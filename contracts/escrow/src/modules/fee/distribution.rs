@@ -57,7 +57,6 @@ pub fn calculate_and_distribute_fees(
         token_client.transfer(contract_address, &addr, &net_amount);
     }
 
-    // All transfers done: notify contract receivers (non-blocking).
     let token = token_client.address.clone();
     notify_receiver(e, platform_address, &token, actual_platform_fees);
     for (addr, net_amount) in net_distributions.iter() {

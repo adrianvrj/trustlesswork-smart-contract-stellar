@@ -1,35 +1,19 @@
-//! Receiver hook (proposed upstream change).
-//!
-//! SEP-41 transfers don't notify the receiver, so a contract receiver (a
-//! payment router, a treasury, a payroll contract, ...) can't react to an
-//! escrow payout by itself. After the escrow has moved the funds, it calls
-//! `on_receive(from, token, amount)` on every contract that received them.
-//!
-//! Safety properties:
-//! - **Backward compatible**: G-accounts and Stellar Asset Contracts are
-//!   skipped; Wasm contracts that don't implement the hook just fail the
-//!   `try_invoke`, which is swallowed. No storage or type change.
-//! - **Non-blocking**: the hook runs with `try_invoke_contract`, so a
-//!   reverting receiver can't block a release or a dispute resolution. The
-//!   funds are already delivered when the hook runs.
-//! - **Checks-effects-interactions**: called last, after flags are persisted
-//!   and every transfer is done. Soroban also forbids re-entering the escrow.
-
-use soroban_sdk::{Executable, Address, Env, IntoVal, InvokeError, Symbol, Val, Vec};
+use soroban_sdk::{Address, Env, Executable, IntoVal, InvokeError, Symbol, Val, Vec};
 
 use crate::events::handler::ReceiverNotified;
 
-pub const ON_RECEIVE_FN: &str = "on_receive";
-
-/// Notifies `receiver` that it got `amount` of `token` from this escrow.
-/// Returns true if the receiver implemented the hook and it succeeded.
-pub fn notify_receiver(e: &Env, receiver: &Address, token: &Address, amount: i128) -> bool {
-    if amount <= 0 {
-        return false;
-    }
-    match receiver.executable() {
-        Some(Executable::Wasm(_)) => {}
-        _ => return false,
+/// Tells a contract receiver that this escrow just paid it, by calling
+/// `on_receive(from, token, amount)` on it. Accounts and asset contracts are
+/// skipped. A missing or failing hook is ignored, so it can't block a payout.
+/// Must be called after all state writes and transfers.
+///
+/// The receiver's code runs inside the signer's transaction. It can't use the
+/// escrow's funds, and it can only use the signer's authorization for calls
+/// the signer explicitly signed as sub-invocations, so signers and transaction
+/// builders must reject authorization entries that list unexpected calls.
+pub fn notify_receiver(e: &Env, receiver: &Address, token: &Address, amount: i128) {
+    if amount <= 0 || !matches!(receiver.executable(), Some(Executable::Wasm(_))) {
+        return;
     }
 
     let args: Vec<Val> = Vec::from_array(
@@ -41,7 +25,7 @@ pub fn notify_receiver(e: &Env, receiver: &Address, token: &Address, amount: i12
         ],
     );
     let success = matches!(
-        e.try_invoke_contract::<Val, InvokeError>(receiver, &Symbol::new(e, ON_RECEIVE_FN), args),
+        e.try_invoke_contract::<Val, InvokeError>(receiver, &Symbol::new(e, "on_receive"), args),
         Ok(Ok(_))
     );
 
@@ -52,5 +36,4 @@ pub fn notify_receiver(e: &Env, receiver: &Address, token: &Address, amount: i12
         success,
     }
     .publish(e);
-    success
 }

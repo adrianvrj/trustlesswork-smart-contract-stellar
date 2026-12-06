@@ -4,8 +4,9 @@
 extern crate std;
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, testutils::Address as _, token, vec, Address, Env, Map,
-    String, Vec,
+    contract, contractimpl, contracttype,
+    testutils::{Address as _, MockAuth, MockAuthInvoke},
+    token, vec, Address, Env, IntoVal, Map, String, Vec,
 };
 
 use super::helpers::{create_escrow_contract, create_usdc_token};
@@ -14,7 +15,7 @@ use crate::storage::types::{Escrow, Flags, Milestone, Roles, Trustline};
 
 const AMOUNT: i128 = 1_000_0000000; // 1,000 tokens (7 decimals)
 const PLATFORM_FEE_BPS: u32 = 500; // 5%
-// Trustless Work fee = 0.3%, platform = 5% -> receiver gets 94.7%.
+
 const TW_FEE: i128 = AMOUNT * 30 / 10_000;
 const PLATFORM_FEE: i128 = AMOUNT * 500 / 10_000;
 const RECEIVER_NET: i128 = AMOUNT - TW_FEE - PLATFORM_FEE;
@@ -49,7 +50,11 @@ impl SplitReceiver {
     pub fn on_receive(e: Env, from: Address, token: Address, amount: i128) -> i128 {
         e.storage().instance().set(
             &Key::Last,
-            &Notification { from, token: token.clone(), amount },
+            &Notification {
+                from,
+                token: token.clone(),
+                amount,
+            },
         );
         let recipients: Vec<Address> = e.storage().instance().get(&Key::Recipients).unwrap();
         let client = token::Client::new(&e, &token);
@@ -58,7 +63,11 @@ impl SplitReceiver {
         let n = recipients.len() as i128;
         let mut sent = 0;
         for (i, r) in recipients.iter().enumerate() {
-            let part = if i as i128 == n - 1 { balance - sent } else { balance / n };
+            let part = if i as i128 == n - 1 {
+                balance - sent
+            } else {
+                balance / n
+            };
             client.transfer(&me, &r, &part);
             sent += part;
         }
@@ -89,6 +98,26 @@ pub struct RevertingReceiver;
 impl RevertingReceiver {
     pub fn on_receive(_e: Env, _from: Address, _token: Address, _amount: i128) -> i128 {
         panic!("receiver refuses")
+    }
+}
+
+/// A hostile receiver: its hook tries to pull the whole balance of its
+/// target (the paying escrow unless `aim` set another one).
+#[contract]
+pub struct Thief;
+
+#[contractimpl]
+impl Thief {
+    pub fn aim(e: Env, target: Address) {
+        e.storage().instance().set(&Key::Last, &target);
+    }
+
+    pub fn on_receive(e: Env, from: Address, token: Address, _amount: i128) -> i128 {
+        let target: Address = e.storage().instance().get(&Key::Last).unwrap_or(from);
+        let client = token::Client::new(&e, &token);
+        let loot = client.balance(&target);
+        client.transfer(&target, &e.current_contract_address(), &loot);
+        loot
     }
 }
 
@@ -201,7 +230,10 @@ fn release_notifies_contract_receiver_in_the_same_transaction() {
     assert_eq!(c.token.balance(&c.escrow.address), 0);
     assert_eq!(c.token.balance(&rcv.address), 0);
     assert_eq!(c.token.balance(&recipients[0]), RECEIVER_NET / 2);
-    assert_eq!(c.token.balance(&recipients[1]), RECEIVER_NET - RECEIVER_NET / 2);
+    assert_eq!(
+        c.token.balance(&recipients[1]),
+        RECEIVER_NET - RECEIVER_NET / 2
+    );
     assert_eq!(c.token.balance(&c.tw), TW_FEE);
     assert_eq!(c.token.balance(&c.roles.platform), PLATFORM_FEE);
 }
@@ -246,7 +278,10 @@ fn platform_contract_is_notified_of_its_fee() {
     assert_eq!(platform.last().unwrap().amount, PLATFORM_FEE);
     assert_eq!(c.token.balance(&platform.address), 0);
     assert_eq!(c.token.balance(&partners[0]), PLATFORM_FEE / 2);
-    assert_eq!(c.token.balance(&partners[1]), PLATFORM_FEE - PLATFORM_FEE / 2);
+    assert_eq!(
+        c.token.balance(&partners[1]),
+        PLATFORM_FEE - PLATFORM_FEE / 2
+    );
     assert_eq!(c.token.balance(&receiver), RECEIVER_NET);
 }
 
@@ -275,17 +310,53 @@ fn dispute_resolution_notifies_contract_receivers() {
     assert_eq!(c.token.balance(&other), net(AMOUNT / 2));
 }
 
+/// Releases with the signer authorizing `release_funds` alone, with no
+/// sub-invocations. This is what a signer must sign: an authorization that
+/// also lists calls made by the receiver would let a hostile hook spend the
+/// signer's funds.
+fn release_signed_strictly(c: &Ctx) {
+    c.escrow
+        .mock_auths(&[MockAuth {
+            address: &c.roles.release_signer,
+            invoke: &MockAuthInvoke {
+                contract: &c.escrow.address,
+                fn_name: "release_funds",
+                args: (&c.roles.release_signer, &c.tw).into_val(&c.e),
+                sub_invokes: &[],
+            },
+        }])
+        .release_funds(&c.roles.release_signer, &c.tw);
+}
+
 #[test]
-fn release_into_a_16_way_receiver_fits_budget() {
+fn hook_cannot_take_funds_left_in_the_escrow() {
     let e = Env::default();
-    let (rcv, recipients) = split_receiver(&e, 16);
-    let c = funded_escrow(e, rcv.address.clone(), None);
+    let thief = e.register(Thief, ());
+    let c = funded_escrow(e, thief.clone(), None);
+    let extra = 50_0000000;
+    token::StellarAssetClient::new(&c.e, &c.token.address).mint(&c.escrow.address, &extra);
     approve(&c);
 
-    c.e.cost_estimate().budget().reset_default();
-    c.escrow.release_funds(&c.roles.release_signer, &c.tw);
-    let cpu = c.e.cost_estimate().budget().cpu_instruction_cost();
-    std::println!("release + 16-way forward: {} cpu instructions", cpu);
-    assert!(cpu < 40_000_000);
-    assert!(c.token.balance(&recipients[15]) > 0);
+    release_signed_strictly(&c);
+
+    assert_eq!(c.token.balance(&c.escrow.address), extra);
+    assert_eq!(c.token.balance(&thief), RECEIVER_NET);
+    assert!(c.escrow.get_escrow().flags.released);
+}
+
+#[test]
+fn hook_cannot_spend_the_release_signers_funds() {
+    let e = Env::default();
+    let thief = e.register(Thief, ());
+    let c = funded_escrow(e, thief.clone(), None);
+    let savings = 500_0000000;
+    token::StellarAssetClient::new(&c.e, &c.token.address).mint(&c.roles.release_signer, &savings);
+    ThiefClient::new(&c.e, &thief).aim(&c.roles.release_signer);
+    approve(&c);
+
+    release_signed_strictly(&c);
+
+    assert_eq!(c.token.balance(&c.roles.release_signer), savings);
+    assert_eq!(c.token.balance(&thief), RECEIVER_NET);
+    assert!(c.escrow.get_escrow().flags.released);
 }

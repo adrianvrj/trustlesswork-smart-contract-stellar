@@ -93,10 +93,9 @@ impl EscrowManager {
             token_client.transfer(&contract_address, &receiver, &fee_result.receiver_amount);
         }
 
-        // Funds are delivered; let contract receivers react (e.g. a payment
-        // router splitting them). Non-blocking, see modules::receiver_hook.
-        notify_receiver(e, &escrow.roles.platform, &escrow.trustline.address, fee_result.platform_fee);
-        notify_receiver(e, &receiver, &escrow.trustline.address, fee_result.receiver_amount);
+        let token = &escrow.trustline.address;
+        notify_receiver(e, &escrow.roles.platform, token, fee_result.platform_fee);
+        notify_receiver(e, &receiver, token, fee_result.receiver_amount);
 
         Ok(())
     }
