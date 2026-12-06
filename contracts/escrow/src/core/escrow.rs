@@ -7,6 +7,7 @@ use crate::core::validators::escrow::{
 };
 use crate::error::ContractError;
 use crate::modules::fee::{FeeCalculator, FeeCalculatorTrait};
+use crate::modules::receiver_hook::notify_receiver;
 use crate::storage::types::{AddressBalance, DataKey, Escrow};
 
 pub struct EscrowManager;
@@ -91,6 +92,11 @@ impl EscrowManager {
         if fee_result.receiver_amount > 0 {
             token_client.transfer(&contract_address, &receiver, &fee_result.receiver_amount);
         }
+
+        // Funds are delivered; let contract receivers react (e.g. a payment
+        // router splitting them). Non-blocking, see modules::receiver_hook.
+        notify_receiver(e, &escrow.roles.platform, &escrow.trustline.address, fee_result.platform_fee);
+        notify_receiver(e, &receiver, &escrow.trustline.address, fee_result.receiver_amount);
 
         Ok(())
     }

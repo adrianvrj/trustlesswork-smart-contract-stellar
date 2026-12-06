@@ -54,6 +54,17 @@ pub struct EscrowDisputed {
     pub escrow: Escrow,
 }
 
+// Receiver hook
+#[contractevent(topics = ["tw_rcv_hook"], data_format = "vec")]
+#[derive(Clone)]
+pub struct ReceiverNotified {
+    #[topic]
+    pub receiver: soroban_sdk::Address,
+    pub token: soroban_sdk::Address,
+    pub amount: i128,
+    pub success: bool,
+}
+
 // Admin / TTL
 #[contractevent(topics = ["tw_ttl_extend"], data_format = "vec")]
 #[derive(Clone)]

@@ -3,6 +3,7 @@ use soroban_sdk::{Address, Env, Map, Vec};
 
 use crate::error::ContractError;
 use super::StandardFeeResult;
+use crate::modules::receiver_hook::notify_receiver;
 use crate::modules::math::{BasicArithmetic, BasicMath};
 
 pub fn calculate_and_distribute_fees(
@@ -54,6 +55,13 @@ pub fn calculate_and_distribute_fees(
 
     for (addr, net_amount) in net_distributions.iter() {
         token_client.transfer(contract_address, &addr, &net_amount);
+    }
+
+    // All transfers done: notify contract receivers (non-blocking).
+    let token = token_client.address.clone();
+    notify_receiver(e, platform_address, &token, actual_platform_fees);
+    for (addr, net_amount) in net_distributions.iter() {
+        notify_receiver(e, &addr, &token, net_amount);
     }
 
     Ok(())
